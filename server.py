@@ -1,11 +1,11 @@
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import os
-import ssl
 import threading
-from asyncio import create_task, AbstractEventLoop
+from asyncio import create_task
 from typing import Optional
 
 from aiohttp import web
@@ -16,6 +16,11 @@ from audio_utils import Whisper, Bark
 from chain import Chain
 from state import State
 
+# --- NEW: libsodium / PyNaCl imports ---
+import nacl.signing
+import nacl.bindings
+import nacl.public
+
 logger = logging.getLogger("pc")
 ROOT = os.path.dirname(__file__)
 
@@ -25,25 +30,121 @@ whisper: Optional[Whisper] = None
 bark: Optional[Bark] = None
 chain: Optional[Chain] = None
 
+# Global sodium keys (Ed25519 + converted Curve25519 for sealed boxes)
+_signing_key: Optional[nacl.signing.SigningKey] = None
+_verify_key: Optional[nacl.signing.VerifyKey] = None
+_curve_private: Optional[nacl.public.PrivateKey] = None
+_curve_public: Optional[nacl.public.PublicKey] = None
 
+
+# -----------------------------
+# Utility: load/save Ed25519 seed
+# -----------------------------
+SEED_B64_HDR = "ED25519-SEED-B64:\n"
+
+
+def _load_or_create_ed25519_seed(path: Optional[str]) -> nacl.signing.SigningKey:
+    """Load an Ed25519 SigningKey from a base64 seed file, or create and save one."""
+    if path:
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = f.read()
+                if not data.startswith(SEED_B64_HDR):
+                    raise ValueError("Bad seed file header")
+                b64 = data[len(SEED_B64_HDR):].strip()
+                seed = base64.b64decode(b64)
+                if len(seed) != 32:
+                    raise ValueError("Seed must be 32 bytes")
+                return nacl.signing.SigningKey(seed)
+        except Exception as e:
+            logger.warning("Failed to load Ed25519 seed from %s: %s; generating new.", path, e)
+    # generate new
+    sk = nacl.signing.SigningKey.generate()
+    if path:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(SEED_B64_HDR)
+                f.write(base64.b64encode(bytes(sk)).decode("ascii"))
+            os.chmod(path, 0o600)
+        except Exception as e:
+            logger.warning("Could not save Ed25519 seed to %s: %s", path, e)
+    return sk
+
+
+def _derive_curve25519_from_ed25519(sk: nacl.signing.SigningKey) -> tuple[nacl.public.PrivateKey, nacl.public.PublicKey]:
+    """Convert Ed25519 (signing) keys to Curve25519 (box) keys using libsodium conversions."""
+    ed25519_sk_bytes = bytes(sk)  # 32-byte seed
+    ed25519_pk_bytes = bytes(sk.verify_key)  # 32-byte public key
+
+    # Convert via libsodium bindings
+    curve_sk_bytes = nacl.bindings.crypto_sign_ed25519_sk_to_curve25519(ed25519_sk_bytes)
+    curve_pk_bytes = nacl.bindings.crypto_sign_ed25519_pk_to_curve25519(ed25519_pk_bytes)
+
+    return nacl.public.PrivateKey(curve_sk_bytes), nacl.public.PublicKey(curve_pk_bytes)
+
+
+# -----------------------------
+# HTTP Handlers (Static)
+# -----------------------------
 async def index(request):
-    content = open(os.path.join(ROOT, "index.html"), "r").read()
+    content = open(os.path.join(ROOT, "index.html"), "r", encoding="utf-8").read()
     return web.Response(content_type="text/html", text=content)
 
 
 async def javascript(request):
-    content = open(os.path.join(ROOT, "client.js"), "r").read()
+    content = open(os.path.join(ROOT, "client.js"), "r", encoding="utf-8").read()
     return web.Response(content_type="application/javascript", text=content)
 
 
 async def css(request):
-    content = open(os.path.join(ROOT, "styles.css"), "r").read()
+    content = open(os.path.join(ROOT, "styles.css"), "r", encoding="utf-8").read()
     return web.Response(content_type="text/css", text=content)
 
 
-async def offer(request):
-    params = await request.json()
+# -----------------------------
+# NEW: publish Curve25519 public key for clients (base64)
+# -----------------------------
+async def sodium_public_key(request):
+    global _curve_public
+    if _curve_public is None:
+        return web.Response(status=500, text="Sodium not initialized")
+    b64 = base64.b64encode(bytes(_curve_public)).decode("ascii")
+    return web.Response(content_type="text/plain", text=b64)
 
+
+# -----------------------------
+# Offer/Answer flow over sealed boxes
+# -----------------------------
+async def offer(request):
+    """
+    Expected request body: raw bytes of crypto_box_seal(message, server_curve25519_public_key)
+    Where `message` is JSON: {"sdp": ..., "type": ...}
+
+    Response body: raw bytes of crypto_box_seal(answer_json, server_curve25519_public_key)
+    """
+    from nacl.bindings import crypto_box_seal_open, crypto_box_seal
+
+    global whisper, bark, chain, _curve_private, _curve_public
+
+    # Read sealed box from client
+    sealed_body: bytes = await request.read()
+    if not sealed_body:
+        return web.Response(status=400, text="Empty body")
+
+    # Decrypt with server keys
+    try:
+        decrypted = crypto_box_seal_open(
+            sealed_body,
+            bytes(_curve_public),
+            bytes(_curve_private),
+        )
+        params = json.loads(decrypted.decode("utf-8"))
+    except Exception as e:
+        logger.exception("Failed to decrypt client offer")
+        return web.Response(status=400, text=f"Decryption failed: {e}")
+
+    # Regular WebRTC flow
     offer = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
 
     state = State()
@@ -165,12 +266,15 @@ async def offer(request):
                 channel.send("playing: silence")
             await asyncio.sleep(0)
 
-    return web.Response(
-        content_type="application/json",
-        text=json.dumps(
-            {"sdp": state.pc.localDescription.sdp, "type": state.pc.localDescription.type}
-        ),
-    )
+    # Build answer JSON
+    answer_payload = json.dumps(
+        {"sdp": state.pc.localDescription.sdp, "type": state.pc.localDescription.type}
+    ).encode("utf-8")
+
+    # Encrypt back to client using server public key (sealed boxes are anonymous sender)
+    sealed = crypto_box_seal(answer_payload, bytes(_curve_public))
+
+    return web.Response(body=sealed, content_type="application/octet-stream")
 
 
 async def on_shutdown(app):
@@ -210,9 +314,7 @@ def create_bg_loop():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="WebRTC AI Voice Chat")
-    parser.add_argument("--cert-file", help="SSL certificate file (for HTTPS)")
-    parser.add_argument("--key-file", help="SSL key file (for HTTPS)")
+    parser = argparse.ArgumentParser(description="WebRTC AI Voice Chat (libsodium transport)")
     parser.add_argument(
         "--host", default="0.0.0.0", help="Host for HTTP server (default: 0.0.0.0)"
     )
@@ -220,13 +322,16 @@ if __name__ == "__main__":
         "--port", type=int, default=8080, help="Port for HTTP server (default: 8080)"
     )
     parser.add_argument(
-        "--ollama-host", default="http://localhost:11434", help="Ollama API Server (default: http://localhost:11434"
+        "--ollama-host", default="http://localhost:11434", help="Ollama API Server (default: http://localhost:11434)"
     )
     parser.add_argument(
         "--whisper-model", default="openai/whisper-small", help="Whisper model (default: openai/whisper-small)"
     )
     parser.add_argument(
         "--bark-model", default="suno/bark-small", help="Bark model (default: suno/bark-small)"
+    )
+    parser.add_argument(
+        "--ed25519-seed-file", default=None, help="Path to persist server Ed25519 seed (base64). If absent, a new key is generated each run."
     )
     parser.add_argument("--verbose", "-v", action="count")
 
@@ -237,30 +342,36 @@ if __name__ == "__main__":
     else:
         logging.basicConfig(level=logging.INFO)
 
+    # Initialize chain + models
     chain = Chain()
     if args.ollama_host:
         chain.set_ollama_host(args.ollama_host)
 
-    if args.whisper_model:
-        whisper = Whisper(model_name=args.whisper_model)
-    else:
-        whisper = Whisper()
+    whisper = Whisper(model_name=args.whisper_model) if args.whisper_model else Whisper()
+    bark = Bark(model_name=args.bark_model) if args.bark_model else Bark()
 
-    if args.bark_model:
-        bark = Bark(model_name=args.bark_model)
-    else:
-        bark = Bark()
+    # Initialize sodium keys
+    _signing_key = _load_or_create_ed25519_seed(args.ed25519_seed_file)
+    _verify_key = _signing_key.verify_key
+    try:
+        _curve_private, _curve_public = _derive_curve25519_from_ed25519(_signing_key)
+    except Exception as e:
+        # Fallback: direct Curve25519 keys (shouldn't happen, but keeps server alive)
+        logger.warning("Ed25519→Curve25519 conversion failed (%s). Falling back to native curve25519 keys.", e)
+        _curve_private = nacl.public.PrivateKey.generate()
+        _curve_public = _curve_private.public_key
 
-    if args.cert_file:
-        ssl_context = ssl.SSLContext()
-        ssl_context.load_cert_chain(args.cert_file, args.key_file)
-    else:
-        ssl_context = None
+    # Log/publicize the Curve25519 public key (base64) for clients
+    curve_b64 = base64.b64encode(bytes(_curve_public)).decode("ascii")
+    logger.info("Curve25519 public key (base64): %s", curve_b64)
 
     app = web.Application()
     app.on_shutdown.append(on_shutdown)
     app.router.add_get("/", index)
     app.router.add_get("/client.js", javascript)
     app.router.add_get("/styles.css", css)
+    app.router.add_get("/pk", sodium_public_key)  # NEW: fetch server curve25519 public key (base64)
     app.router.add_post("/offer", offer)
-    web.run_app(app, host=args.host, port=args.port, ssl_context=ssl_context)
+
+    # Run plain HTTP (no TLS). Payload confidentiality relies on sealed boxes.
+    web.run_app(app, host=args.host, port=args.port)
